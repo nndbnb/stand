@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import fcntl
 import gzip
 import hashlib
@@ -10,6 +11,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -112,9 +114,13 @@ def raw_events(day):
     env = environment()
     s3 = lr5.s3_client(env)
     prefix = env.get("COLLECTOR_LAKE_PREFIX", "raw").strip("/") + f"/stream/dt={day}/"
+    reported = None
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=env["S3_BUCKET"], Prefix=prefix):
         for obj in sorted(page.get("Contents", []), key=lambda item: item["Key"]):
             if obj["Key"].endswith(".jsonl.gz"):
+                if reported is None or time.monotonic() - reported >= 5:
+                    print("S3: " + obj["Key"], file=sys.stderr, flush=True)
+                    reported = time.monotonic()
                 body = s3.get_object(Bucket=env["S3_BUCKET"], Key=obj["Key"])["Body"]
                 try:
                     with gzip.GzipFile(fileobj=body) as source:
@@ -138,33 +144,38 @@ def latency(day):
     if day >= datetime.now(UTC).date():
         raise ValueError("Для замера нужны прошедшие UTC-сутки")
     import duckdb
+    print(f"LATENCY {day}: читаю закрытые файлы S3", file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory() as folder:
-        db = duckdb.connect(str(Path(folder) / "latency.duckdb"))
-        db.execute("CREATE TABLE lag (seconds DOUBLE, received TIMESTAMP)")
+        path = Path(folder) / "lag.csv"
         invalid = negative = total = 0
-        batch = []
-        for row in raw_events(day):
-            total += 1
-            try:
-                received = stamp(row["received_at"])
-                delay = (received - stamp(row["event_time"])).total_seconds()
-                if received.date() != day:
-                    raise ValueError("wrong receive partition")
-                if delay < 0:
-                    negative += 1
-                    continue
-                batch.append((delay, received.replace(tzinfo=None)))
-            except (ValueError, TypeError, KeyError):
-                invalid += 1
-            if len(batch) >= 1000:
-                db.executemany("INSERT INTO lag VALUES (?, ?)", batch)
-                batch.clear()
-        if batch:
-            db.executemany("INSERT INTO lag VALUES (?, ?)", batch)
-        count, quantiles, first, last, polls = db.execute("""SELECT count(*),
-            quantile_cont(seconds, [0.5,0.95,0.99]), min(received), max(received),
-            count(DISTINCT received) FROM lag""").fetchone()
-        db.close()
+        reported = time.monotonic()
+        with path.open("w", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(("seconds", "received"))
+            for row in raw_events(day):
+                total += 1
+                try:
+                    received = stamp(row["received_at"])
+                    delay = (received - stamp(row["event_time"])).total_seconds()
+                    if received.date() != day:
+                        raise ValueError("wrong receive partition")
+                    if delay < 0:
+                        negative += 1
+                    else:
+                        writer.writerow((delay, received.replace(tzinfo=None).isoformat()))
+                except (ValueError, TypeError, KeyError):
+                    invalid += 1
+                if total % 10000 == 0 and time.monotonic() - reported >= 5:
+                    print(f"LATENCY: прочитано {total:,}, некорректных {invalid}, "
+                          f"отрицательных {negative}", file=sys.stderr, flush=True)
+                    reported = time.monotonic()
+        print(f"LATENCY: прочитано {total:,}; считаю процентили", file=sys.stderr, flush=True)
+        with duckdb.connect() as db:
+            count, quantiles, first, last, polls = db.execute("""SELECT count(*),
+                quantile_cont(seconds, [0.5,0.95,0.99]), min(received), max(received),
+                count(DISTINCT received)
+                FROM read_csv(?, header=true, columns={'seconds':'DOUBLE','received':'TIMESTAMP'})""",
+                [str(path)]).fetchone()
     if count < 2:
         raise ValueError("Недостаточно реальных событий за выбранные сутки")
     duration = max(1, (last - first).total_seconds())
