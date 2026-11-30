@@ -246,8 +246,13 @@ def start(name="live", config=None, checkpoint=None):
                   if j["state"] not in ("FINISHED", "FAILED", "CANCELED")]
         if state and state.get("phase") == "submitting":
             submitted_ms = stamp(state["submitted_utc"]).timestamp() * 1000
-            recent = [j for j in matching if j["start-time"] >= submitted_ms - 2000]
+            recent = [j for j in active if j["name"] == "lr8_" + name
+                      and j["start-time"] >= submitted_ms - 2000]
             if recent:
+                if checkpoint and checkpoint != state.get("checkpoint"):
+                    raise ValueError("Предыдущая попытка ещё активна с другим checkpoint. "
+                                     "Проверь status и Exceptions во Flink; дождись FAILED "
+                                     "или отмени только это задание перед recover")
                 recovered = max(recent, key=lambda j: j["start-time"])
                 state.update({"job_id": recovered["jid"], "phase": "submitted"})
                 save(name, state)
@@ -275,6 +280,12 @@ def start(name="live", config=None, checkpoint=None):
                       "window_seconds": policy["window_seconds"],
                       "watermark_seconds": policy["watermark_seconds"]}
         sql = render(config, checkpoint)
+        if checkpoint:
+            relative = checkpoint.split("/opt/flink/state/", 1)[1]
+            metadata = ROOT / "data/stream/flink" / relative / "_metadata"
+            if not metadata.is_file():
+                raise ValueError("Checkpoint отсутствует на диске WSL: " + checkpoint
+                                 + ". План запуска не изменён")
         path = OUT / (name + ".sql")
         path.write_text(sql)
         # A readable SQL file is required by Flink's container user.
@@ -286,8 +297,15 @@ def start(name="live", config=None, checkpoint=None):
         matches = re.findall(r"Job ID:\s*([a-f0-9]{32})", output)
         if not matches or "[ERROR]" in output:
             raise RuntimeError("Flink SQL не подтвердил запуск. " + redact(output[-2500:]))
-        return save(name, {"config": config, "job_id": matches[-1], "phase": "submitted", "template_sha256": digest,
-                          "checkpoint": checkpoint, "submitted_utc": datetime.now(UTC).isoformat()})
+        job = api("/jobs/" + matches[-1])
+        result = save(name, {"config": config, "job_id": matches[-1],
+                            "phase": "failed" if job["state"] in ("FAILED", "CANCELED", "FINISHED") else "submitted",
+                            "template_sha256": digest, "checkpoint": checkpoint,
+                            "submitted_utc": datetime.now(UTC).isoformat()})
+        if result["phase"] == "failed":
+            details = api("/jobs/" + matches[-1] + "/exceptions").get("root-exception", "")
+            raise RuntimeError(f"Flink: {job['state']}. " + redact(details[:2000]))
+        return result
 
 
 def checkpoint(name):

@@ -134,13 +134,20 @@ class StreamingLab(unittest.TestCase):
                       window_seconds=60, watermark_seconds=19)
         checkpoint = 'file:/opt/flink/state/checkpoints/' + 'a' * 32 + '/chk-4'
         with tempfile.TemporaryDirectory() as folder:
-            with patch.object(lr8, 'OUT', Path(folder)), patch.object(lr8, 'environment', return_value=env), \
-                 patch.object(lr8, 'api', return_value={'jobs': []}), \
+            root = Path(folder)
+            (root / 'jobs').mkdir()
+            (root / 'jobs/stream.sql').write_text((lr8.ROOT / 'jobs/stream.sql').read_text())
+            metadata = root / 'data/stream/flink/checkpoints' / ('a' * 32) / 'chk-4/_metadata'
+            metadata.parent.mkdir(parents=True)
+            metadata.write_text('checkpoint')
+            with patch.object(lr8, 'ROOT', root), \
+                 patch.object(lr8, 'OUT', root / 'state'), patch.object(lr8, 'environment', return_value=env), \
+                 patch.object(lr8, 'api', side_effect=lambda p: {'jobs': []} if p.endswith('/overview') else {'state': 'RUNNING'}), \
                  patch.object(lr8, 'compose', return_value='Job ID: ' + 'b' * 32):
                 lr8.start(config=config)
                 restored = lr8.start(checkpoint=checkpoint)
                 self.assertEqual(restored['config'], config)
-                sql = (Path(folder) / 'live.sql').read_text()
+                sql = (root / 'state/live.sql').read_text()
                 self.assertIn("execution.state-recovery.path' = '" + checkpoint, sql)
                 self.assertIn("INTERVAL '19' SECOND", sql)
                 self.assertIn('event_time TIMESTAMP(3)', sql)
