@@ -6,13 +6,61 @@ import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "jobs"))
 import lr8
+import lr8_experiment
 
 
 class StreamingLab(unittest.TestCase):
+    def test_watermark_discovers_operator_scoped_subtask_metrics(self):
+        watermark = 1792478100000
+        visited = []
+        def api(path):
+            visited.append(path)
+            if path == '/jobs/job':
+                return {'state': 'RUNNING', 'vertices': [{'id': 'v', 'parallelism': 2}]}
+            if '?' not in path:
+                return [{'id': 'Source: Kafka.currentOutputWatermark'},
+                        {'id': 'Window.currentInputWatermark'}]
+            selected = parse_qs(urlsplit(path).query)['get'][0]
+            self.assertIn('Source: Kafka.currentOutputWatermark', selected)
+            if '/subtasks/1/' in path:
+                return [{'id': 'Window.currentInputWatermark', 'value': str(-2**63)}]
+            return [{'id': 'Window.currentInputWatermark', 'value': str(watermark)},
+                    {'id': 'Source: Kafka.currentOutputWatermark', 'value': str(watermark + 1000)}]
+        with patch.object(lr8, 'api', side_effect=api):
+            self.assertEqual(lr8_experiment.watermark('job'), watermark)
+        self.assertTrue(any('/subtasks/1/metrics?' in path for path in visited))
+
+    def test_watermark_reports_terminal_job_instead_of_waiting(self):
+        with patch.object(lr8, 'api', side_effect=[{'state': 'FAILED'}, {'root-exception': 'source failed'}]):
+            with self.assertRaisesRegex(RuntimeError, 'source failed'):
+                lr8_experiment.watermark('job')
+
+    def test_late_resume_does_not_resend_seed_events(self):
+        case = {'name': 'late_test', 'base': '2026-10-20T06:00:00+00:00',
+                'config': {'table': 'events_rt_late_test', 'topic': 'topic',
+                           'window_seconds': 60, 'watermark_seconds': 21},
+                'sample': {'SECID': 'SBER', 'QTY': 2}}
+        rows = [{'start': '2026-10-20 06:00:00', 'end': '2026-10-20 06:01:00',
+                 'SECID': 'SBER', 'events': 1, 'entities': 1, 'qty_sum': 2}]
+        observed = int(datetime(2026, 10, 20, 6, 1, 2, tzinfo=timezone.utc).timestamp() * 1000)
+        with patch.object(lr8, 'read', side_effect=lambda key: case if key == 'late_case' else {'job_id': 'job'}), \
+             patch.object(lr8, 'table_rows', return_value=rows), patch.object(lr8, 'save', side_effect=lambda n,v: v), \
+             patch.object(lr8, 'update_notes'), patch.object(lr8, 'cancel'), \
+             patch.object(lr8_experiment, 'watermark', return_value=observed), \
+             patch.object(lr8_experiment, 'wait_checkpoint'), \
+             patch.object(lr8_experiment, 'wait_consumed', return_value={}), \
+             patch.object(lr8_experiment, 'setup') as setup, patch.object(lr8_experiment, 'push') as push:
+            result = lr8_experiment.late(date(2026, 10, 20), resume=True)
+        setup.assert_not_called()
+        push.assert_called_once()
+        self.assertEqual(len(push.call_args.args[1]), 1)
+        self.assertTrue(result['late_ignored'])
+
     def test_catalog_ddl_uses_quoted_literals_in_settings(self):
         env = {'CATALOG_URI': 'http://catalog:8181/catalog', 'S3_ACCESS_KEY': 'key',
                'S3_SECRET_KEY': "secret'with\\slashes", 'S3_ENDPOINT': 'http://s3:9000',

@@ -9,16 +9,23 @@ import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 import lr8
 
 
 def wait_for(check, description, timeout=300):
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
+    reported = started
+    print(description + "…", file=sys.stderr, flush=True)
     while time.monotonic() < deadline:
         result = check()
         if result:
             return result
+        if time.monotonic() - reported >= 30:
+            print(f"Ожидание {int(time.monotonic() - started)} с: {description}", file=sys.stderr, flush=True)
+            reported = time.monotonic()
         time.sleep(3)
     raise TimeoutError(description + ". Проверь Flink UI :8083, job exceptions и checkpoint errors")
 
@@ -42,11 +49,27 @@ def record(sample, moment, key):
 
 def watermark(job_id):
     values = []
-    for vertex in lr8.api("/jobs/" + job_id)["vertices"]:
-        metrics = lr8.api(f"/jobs/{job_id}/vertices/{vertex['id']}/metrics"
-                          "?get=currentInputWatermark,currentOutputWatermark")
-        values.extend(int(m["value"]) for m in metrics
-                      if m["value"].lstrip("-").isdigit() and int(m["value"]) > 0)
+    job = lr8.api("/jobs/" + job_id)
+    if job["state"] in ("FAILED", "CANCELED", "FINISHED"):
+        error = lr8.api("/jobs/" + job_id + "/exceptions").get("root-exception", "")
+        raise RuntimeError(f"Задание {job_id}: {job['state']}. {error[:1500]}")
+    for vertex in job["vertices"]:
+        for index in range(vertex["parallelism"]):
+            endpoint = f"/jobs/{job_id}/vertices/{vertex['id']}/subtasks/{index}/metrics"
+            available = lr8.api(endpoint)
+            names = [m["id"] for m in available
+                     if m["id"].endswith(("currentInputWatermark", "currentOutputWatermark"))]
+            if not names:
+                continue
+            metrics = lr8.api(endpoint + "?" + urlencode({"get": ",".join(names)}))
+            for metric in metrics:
+                try:
+                    value = int(metric["value"])
+                except (ValueError, TypeError):
+                    continue
+                # Exclude uninitialized Long.MIN_VALUE and end-of-input Long.MAX_VALUE.
+                if 0 < value < 253402300799999:
+                    values.append(value)
     return min(values) if values else None
 
 
@@ -107,8 +130,10 @@ def wait_consumed(case, count):
     return wait_for(committed, "Flink не подтвердил смещения Kafka после checkpoint", timeout=420)
 
 
-def late(day):
-    case = setup(day, "late")
+def late(day, resume=False):
+    case = lr8.read("late_case") if resume else setup(day, "late")
+    if resume and case.get("late_started"):
+        raise ValueError("Отправка позднего события уже начиналась; проверь late_result.json и журнал задания")
     config, sample = case["config"], case["sample"]
     base = lr8.stamp(case["base"])
     win = config["window_seconds"]
@@ -116,7 +141,8 @@ def late(day):
     # The normal event closes the first window and leaves a later window open.
     first = record(sample, base + timedelta(seconds=1), "lr8-first-" + case["name"])
     advance = base + timedelta(seconds=win + delay + 2)
-    push(case, [first, record(sample, advance, "lr8-advance-" + case["name"])])
+    if not resume:
+        push(case, [first, record(sample, advance, "lr8-advance-" + case["name"])])
     before = wait_for(lambda: lr8.table_rows(config["table"]), "Первое окно не записано")
     wm = wait_for(lambda: watermark(lr8.read(case["name"])["job_id"]), "Watermark не продвинулся")
     # Copy a real event with event time exactly two window lengths behind the observed watermark.
@@ -124,6 +150,8 @@ def late(day):
     late_key = "lr8-late-" + case["name"]
     before_target = [r for r in before if r["start"] <= late_time.strftime("%Y-%m-%d %H:%M:%S") < r["end"]]
     sent_ms = int(time.time() * 1000)
+    case["late_started"] = True
+    lr8.save("late_case", case)
     push(case, [record(sample, late_time, late_key)])
     wait_checkpoint(case["name"], sent_ms)
     consumed = wait_consumed(case, 3)
@@ -241,11 +269,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("late", "recovery-prepare", "replay-day"):
-        sub.add_parser(name).add_argument("day", type=date.fromisoformat)
+        command = sub.add_parser(name)
+        command.add_argument("day", type=date.fromisoformat)
+        if name == "late":
+            command.add_argument("--resume", action="store_true", help="продолжить существующий опыт до отправки late")
     sub.add_parser("recovery-finish")
     args = p.parse_args()
-    result = {"late": late, "recovery-prepare": recovery_prepare, "replay-day": replay_day}.get(args.command)
-    value = result(args.day) if result else recovery_finish()
+    if args.command == "late":
+        value = late(args.day, resume=args.resume)
+    elif args.command == "recovery-finish":
+        value = recovery_finish()
+    else:
+        value = {"recovery-prepare": recovery_prepare, "replay-day": replay_day}[args.command](args.day)
     print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
 
 
