@@ -93,10 +93,11 @@ def configure():
         path.chmod(0o600)
     for k, v in {"STREAM": "flink", "COLLECTOR_MODE": "produce", "COMPOSE_FILE": ":".join(files)}.items():
         set_key(ROOT / ".env", k, v, quote_mode="never")
-    for name in ("data/stream/flink", "data/lr8/maintenance"):
-        folder = ROOT / name
-        folder.mkdir(parents=True, exist_ok=True)
-        folder.chmod(0o777)  # Flink and Spark use different container UIDs.
+    # These bind mounts may already belong to container UIDs. Prepare their
+    # permissions through the root stand-init service, as for the base stand.
+    compose("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "stand-init", "-c",
+            "mkdir -p /stand/stream/flink /stand/lr8/maintenance && "
+            "chmod 0777 /stand/stream/flink /stand/lr8/maintenance")
     for name in ("NOTES.md", "CATALOG.md"):
         section = (ROOT / "docs/lr8" / name).read_text()
         target = ROOT / name
