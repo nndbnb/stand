@@ -22,11 +22,11 @@ async function test() {
             chart = body;
             value = {entryId: 'rt-chart'};
         } else if (path === '/v1/entries/rt-chart') {
-            if (body) chart = {...chart, ...body};
+            // Match the real US API: a publish with revId ignores new data.
+            if (body && !body.revId) chart = {...chart, ...body};
             value = {...chart, revId: 'chart-rev'};
         } else if (path === '/v1/entries/dash') {
-            if (body) {
-                assert.equal(body.revId, dashboard.revId);
+            if (body && !body.revId) {
                 dashboard = {...dashboard, ...body, revId: 'rev2'};
             }
             value = structuredClone(dashboard);

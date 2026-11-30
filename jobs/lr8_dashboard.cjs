@@ -56,11 +56,15 @@ async function main(input, fetchImpl = fetch) {
         chart = await request('bi-us', '/v1/entries', {scope: 'widget', type: 'd3_ql_node', name: title,
             workbookId, mode: 'publish', data: {shared: JSON.stringify(shared)}, links: {connection: connectionId}});
     } else {
-        const previous = await request('bi-us', `/v1/entries/${chart.entryId}`);
-        await request('bi-us', `/v1/entries/${chart.entryId}`, {mode: 'publish', revId: previous.revId,
+        // In US, publish with revId republishes an existing revision and ignores data.
+        await request('bi-us', `/v1/entries/${chart.entryId}`, {mode: 'publish',
             data: {shared: JSON.stringify(shared)}, links: {connection: connectionId}});
     }
-    const previous = await request('bi-us', `/v1/entries/${dashboardId}`);
+    const savedChart = await request('bi-us', `/v1/entries/${chart.entryId}?branch=published`);
+    if (JSON.parse(savedChart.data.shared).queryValue !== query) {
+        throw new Error('Не подтверждён запрос опубликованного чарта ЛР8');
+    }
+    const previous = await request('bi-us', `/v1/entries/${dashboardId}?branch=published&includeLinks=true`);
     const data = structuredClone(previous.data);
     const tab = data.tabs[0];
     const itemId = 'lr8-live';
@@ -74,12 +78,15 @@ async function main(input, fetchImpl = fetch) {
         tab.items.find(item => item.id === itemId).data.tabs[0].chartId = chart.entryId;
     }
     data.settings = {...data.settings, autoupdateInterval: 60};
-    await request('bi-us', `/v1/entries/${dashboardId}`, {mode: 'publish', revId: previous.revId,
+    await request('bi-us', `/v1/entries/${dashboardId}`, {mode: 'publish',
         data, links: {...previous.links, lr8chart: chart.entryId}});
-    const saved = await request('bi-us', `/v1/entries/${dashboardId}`);
+    const saved = await request('bi-us', `/v1/entries/${dashboardId}?branch=published&includeLinks=true`);
     if (saved.data.settings.autoupdateInterval !== 60 ||
         saved.data.tabs[0].items.filter(item => item.id === itemId).length !== 1) {
-        throw new Error('Не подтверждены панель и интервал обновления');
+        throw new Error('Не подтверждены панель и интервал обновления: ' + JSON.stringify({
+            interval: saved.data.settings.autoupdateInterval,
+            matchingItems: saved.data.tabs[0].items.filter(item => item.id === itemId).length,
+        }));
     }
     return {dashboardId, chartId: chart.entryId, autoupdateInterval: 60, query_verified: true,
         visual_review_required: true, dashboard_before: {data: previous.data, links: previous.links}};
