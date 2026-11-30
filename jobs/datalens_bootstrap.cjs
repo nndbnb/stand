@@ -117,7 +117,9 @@ async function main(input, fetchImpl=fetch) {
         annotation:{description:'Три вопроса к истории MOEX. Событие — снимок бумаги, не сделка и не оборот. Все даты UTC. Отсутствие событий не равно отсутствию торгов.'},
     });
     const saved=await request('bi-us',`/v1/entries/${dashboard.entryId}`);
-    if (saved.data.tabs[0].items.length!==3) throw new Error('В дашборде не три графика');
+    const savedCharts=new Set(saved.data.tabs.flatMap(tab=>tab.items)
+        .flatMap(item=>item.data?.tabs || []).map(tab=>tab.chartId));
+    if (charts.some(chart=>!savedCharts.has(chart.id))) throw new Error('В дашборде отсутствует график ЛР5');
     return {workbookId,connectionId,dashboardId:dashboard.entryId,charts,backend_queries_verified:true,
         saved_entries_verified:true,visual_review_required:true,checked_at_utc:new Date().toISOString()};
 }
@@ -127,4 +129,3 @@ if (require.main===module || !module.parent) {
     main(JSON.parse(fs.readFileSync(0,'utf8'))).then(result=>process.stdout.write(JSON.stringify(result)))
       .catch(error=>{process.stderr.write(error.message+'\n');process.exitCode=1;});
 }
-

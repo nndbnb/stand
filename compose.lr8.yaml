@@ -1,0 +1,23 @@
+# Дополнения студента к готовым сервисам Flink.
+services:
+  stream:
+    volumes:
+      - ./data/lr8:/opt/lr8:ro
+  lr8-maintenance:
+    image: bigdata-stand/spark:2
+    profiles: [lab8]
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+    entrypoint: ["/opt/spark/bin/spark-submit", "/opt/jobs/lr8_maintenance.py", "--watch"]
+    volumes:
+      - ${JOBS_DIR:-./jobs}:/opt/jobs:ro
+      - ./data/lr8/maintenance:/home/spark/lr8
+      - ./data/lr8:/opt/lr8:ro
+    networks: [stand]
+    mem_limit: 3g
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}

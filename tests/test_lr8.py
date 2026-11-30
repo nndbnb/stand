@@ -1,0 +1,89 @@
+"""Regressions that would invalidate the lab measurements or replay proof."""
+import json
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "jobs"))
+import lr8
+
+
+class StreamingLab(unittest.TestCase):
+    def test_hourly_distinct_is_not_summed(self):
+        rows = [dict(start="2026-10-20 06:00:00", end="2026-10-20 06:01:00", SECID="SBER",
+                     events=3, entities=1, qty_sum=12),
+                dict(start="2026-10-20 06:01:00", end="2026-10-20 06:02:00", SECID="SBER",
+                     events=4, entities=1, qty_sum=20),
+                dict(start="2026-10-21 06:01:00", end="2026-10-21 06:02:00", SECID="SBER",
+                     events=100, entities=1, qty_sum=100)]
+        self.assertEqual(lr8.hourly(rows, date(2026, 10, 20)), {("2026-10-20 06", "SBER"): [7, 1, 32]})
+        lr8.assert_unique(rows)
+        with self.assertRaisesRegex(ValueError, "повторяются"):
+            lr8.assert_unique(rows + rows[:1])
+
+    def test_policy_uses_observed_tail_without_silent_cap(self):
+        small = lr8.choose_policy(8.1, 10)
+        large = lr8.choose_policy(7200, 10)
+        self.assertEqual(small["watermark_seconds"], 19)
+        self.assertEqual(large["watermark_seconds"], 7210)
+        self.assertEqual(3600 % small["window_seconds"], 0)
+
+    def test_utc_receive_time(self):
+        self.assertEqual(lr8.stamp("2026-10-20T03:01:00+03:00"),
+                         datetime(2026, 10, 20, 0, 1, tzinfo=timezone.utc))
+        with self.assertRaises(ValueError):
+            lr8.stamp("2026-10-20T03:01:00")
+
+    def test_latency_measures_real_rows_and_reports_bad_timestamps(self):
+        try:
+            import duckdb
+        except ImportError:
+            self.skipTest("Install requirements-lr8.txt")
+        rows = [dict(event_time=f"2026-10-20T06:00:0{i}+00:00", received_at="2026-10-20T06:00:10Z")
+                for i in (1, 3, 5)]
+        rows += [dict(event_time="2026-10-20T07:00:00Z", received_at="2026-10-20T06:00:00Z"),
+                 dict(event_time="bad", received_at="2026-10-20T06:00:00Z")]
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(lr8, "OUT", Path(folder)), patch.object(lr8, "raw_events", return_value=iter(rows)), \
+                 patch.object(lr8, "environment", return_value={}), patch.object(lr8, "update_notes"):
+                result = lr8.latency(date(2026, 10, 20))
+            self.assertEqual(result["valid"], 3)
+            self.assertEqual(result["negative"], 1)
+            self.assertEqual(result["invalid"], 1)
+            self.assertEqual(result["p50_seconds"], 7)
+            self.assertAlmostEqual(result["p99_seconds"], 8.96)
+
+    def test_start_refuses_to_replay_into_existing_sink(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "live.json").write_text(json.dumps({"job_id": "a" * 32, "config": {}}))
+            with patch.object(lr8, "OUT", path), patch.object(lr8, "api", return_value={"jobs": []}):
+                with self.assertRaisesRegex(ValueError, "recover"):
+                    lr8.start()
+
+    def test_recovery_keeps_original_window_and_sql(self):
+        env = {k: 'test-value' for k in ('CATALOG_URI', 'CATALOG_WAREHOUSE', 'S3_ENDPOINT',
+               'S3_ACCESS_KEY', 'S3_SECRET_KEY', 'S3_REGION', 'BROKER_BOOTSTRAP', 'REGISTRY_URL')}
+        config = dict(name='lr8_live', table='events_rt', topic='moex.tqbr.events',
+                      window_seconds=60, watermark_seconds=19)
+        checkpoint = 'file:/opt/flink/state/checkpoints/' + 'a' * 32 + '/chk-4'
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(lr8, 'OUT', Path(folder)), patch.object(lr8, 'environment', return_value=env), \
+                 patch.object(lr8, 'api', return_value={'jobs': []}), \
+                 patch.object(lr8, 'compose', return_value='Job ID: ' + 'b' * 32):
+                lr8.start(config=config)
+                restored = lr8.start(checkpoint=checkpoint)
+                self.assertEqual(restored['config'], config)
+                sql = (Path(folder) / 'live.sql').read_text()
+                self.assertIn("execution.state-recovery.path' = '" + checkpoint, sql)
+                self.assertIn("INTERVAL '19' SECOND", sql)
+                self.assertIn('event_time TIMESTAMP(3)', sql)
+                self.assertNotIn('TIMESTAMP_LTZ', sql)
+
+
+if __name__ == "__main__":
+    unittest.main()
