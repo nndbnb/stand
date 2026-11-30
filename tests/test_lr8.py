@@ -51,11 +51,12 @@ class StreamingLab(unittest.TestCase):
             with patch.object(lr8, "OUT", Path(folder)), patch.object(lr8, "raw_events", return_value=iter(rows)), \
                  patch.object(lr8, "environment", return_value={}), patch.object(lr8, "update_notes"):
                 result = lr8.latency(date(2026, 10, 20))
-            self.assertEqual(result["valid"], 3)
+            self.assertEqual(result["valid"], 4)
             self.assertEqual(result["negative"], 1)
             self.assertEqual(result["invalid"], 1)
-            self.assertEqual(result["p50_seconds"], 7)
-            self.assertAlmostEqual(result["p99_seconds"], 8.96)
+            self.assertEqual(result["p50_seconds"], 6)
+            self.assertAlmostEqual(result["p99_seconds"], 8.94)
+            self.assertEqual(result["min_seconds"], -3600)
 
     def test_start_refuses_to_replay_into_existing_sink(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -82,6 +83,8 @@ class StreamingLab(unittest.TestCase):
                 self.assertIn("execution.state-recovery.path' = '" + checkpoint, sql)
                 self.assertIn("INTERVAL '19' SECOND", sql)
                 self.assertIn('event_time TIMESTAMP(3)', sql)
+                self.assertIn('COUNT(DISTINCT SECID)', sql)
+                self.assertNotIn('COUNT(DISTINCT BOARDID, SECID)', sql)
                 self.assertNotIn('TIMESTAMP_LTZ', sql)
 
 

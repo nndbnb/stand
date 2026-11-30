@@ -161,8 +161,7 @@ def latency(day):
                         raise ValueError("wrong receive partition")
                     if delay < 0:
                         negative += 1
-                    else:
-                        writer.writerow((delay, received.replace(tzinfo=None).isoformat()))
+                    writer.writerow((delay, received.replace(tzinfo=None).isoformat()))
                 except (ValueError, TypeError, KeyError):
                     invalid += 1
                 if total % 10000 == 0 and time.monotonic() - reported >= 5:
@@ -171,18 +170,20 @@ def latency(day):
                     reported = time.monotonic()
         print(f"LATENCY: прочитано {total:,}; считаю процентили", file=sys.stderr, flush=True)
         with duckdb.connect() as db:
-            count, quantiles, first, last, polls = db.execute("""SELECT count(*),
+            count, quantiles, first, last, polls, minimum, maximum = db.execute("""SELECT count(*),
                 quantile_cont(seconds, [0.5,0.95,0.99]), min(received), max(received),
-                count(DISTINCT received)
+                count(DISTINCT received), min(seconds), max(seconds)
                 FROM read_csv(?, header=true, columns={'seconds':'DOUBLE','received':'TIMESTAMP'})""",
                 [str(path)]).fetchone()
     if count < 2:
         raise ValueError("Недостаточно реальных событий за выбранные сутки")
     duration = max(1, (last - first).total_seconds())
-    policy = choose_policy(quantiles[2], float(environment().get("COLLECTOR_POLL_SECONDS", "10")))
+    policy = choose_policy(max(0, quantiles[2]), float(environment().get("COLLECTOR_POLL_SECONDS", "10")))
     result = save("latency", {"day": str(day), "total": total, "valid": count,
         "invalid": invalid, "negative": negative, "p50_seconds": quantiles[0],
         "p95_seconds": quantiles[1], "p99_seconds": quantiles[2],
+        "min_seconds": minimum, "max_seconds": maximum,
+        "quantile_population": "Все корректные разности received_at - event_time, включая отрицательные",
         "first_received_utc": str(first), "last_received_utc": str(last),
         "events_per_second_observed": count / duration, "distinct_receive_times": polls,
         "receive_times_per_second": polls / duration, **policy})

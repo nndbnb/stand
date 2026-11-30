@@ -53,7 +53,7 @@ WHERE event_key IS NOT NULL AND event_key <> '' AND event_time IS NOT NULL
 INSERT INTO lake.clean.{{TABLE}}
 SELECT CAST(window_start AS DATE), CAST(window_start AS TIMESTAMP(3)),
        CAST(window_end AS TIMESTAMP(3)), SECID,
-       COUNT(*), COUNT(DISTINCT BOARDID, SECID), COALESCE(SUM(QTY), CAST(0 AS BIGINT))
+       COUNT(*), COUNT(DISTINCT SECID), COALESCE(SUM(QTY), CAST(0 AS BIGINT))
 FROM TABLE(TUMBLE(TABLE valid_events, DESCRIPTOR(event_time),
                   INTERVAL '{{WINDOW_SECONDS}}' SECOND))
 GROUP BY window_start, window_end, SECID;
