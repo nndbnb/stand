@@ -307,12 +307,16 @@ def checkpoint(name):
 def warehouse():
     env = environment()
     ch = lr5.Warehouse(env)
-    ch.query("""CREATE DATABASE IF NOT EXISTS lake_ice
-        ENGINE=DataLakeCatalog({uri:String}, {key:String}, {secret:String})
-        SETTINGS catalog_type='rest', storage_endpoint={endpoint:String}, warehouse={warehouse:String}""",
-        {"uri": env["CATALOG_URI"], "key": env["S3_ACCESS_KEY"], "secret": env["S3_SECRET_KEY"],
-         "endpoint": env["S3_ENDPOINT"].rstrip("/") + "/" + env["S3_BUCKET"],
-         "warehouse": env["CATALOG_WAREHOUSE"]})
+    quote = lr5.quote
+    uri = quote(env["CATALOG_URI"])
+    key = quote(env["S3_ACCESS_KEY"])
+    secret = quote(env["S3_SECRET_KEY"])
+    endpoint = quote(env["S3_ENDPOINT"].rstrip("/") + "/" + env["S3_BUCKET"])
+    catalog_warehouse = quote(env["CATALOG_WAREHOUSE"])
+    # CREATE DATABASE SETTINGS requires SQL literals in ClickHouse 26.3.
+    ch.query(f"""CREATE DATABASE IF NOT EXISTS lake_ice
+        ENGINE=DataLakeCatalog({uri}, {key}, {secret})
+        SETTINGS catalog_type='rest', storage_endpoint={endpoint}, warehouse={catalog_warehouse}""")
     return ch
 
 

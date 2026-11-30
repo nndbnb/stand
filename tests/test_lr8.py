@@ -13,6 +13,19 @@ import lr8
 
 
 class StreamingLab(unittest.TestCase):
+    def test_catalog_ddl_uses_quoted_literals_in_settings(self):
+        env = {'CATALOG_URI': 'http://catalog:8181/catalog', 'S3_ACCESS_KEY': 'key',
+               'S3_SECRET_KEY': "secret'with\\slashes", 'S3_ENDPOINT': 'http://s3:9000',
+               'S3_BUCKET': 'lake', 'CATALOG_WAREHOUSE': "student's warehouse"}
+        with patch.object(lr8, 'environment', return_value=env), patch.object(lr8.lr5, 'Warehouse') as client:
+            lr8.warehouse()
+            sql = client.return_value.query.call_args.args[0]
+        self.assertNotIn('{endpoint:String}', sql)
+        self.assertNotIn('{warehouse:String}', sql)
+        self.assertIn("storage_endpoint='http://s3:9000/lake'", sql)
+        self.assertIn("warehouse='student''s warehouse'", sql)
+        self.assertIn(lr8.lr5.quote(env['S3_SECRET_KEY']), sql)
+
     def test_hourly_distinct_is_not_summed(self):
         rows = [dict(start="2026-10-20 06:00:00", end="2026-10-20 06:01:00", SECID="SBER",
                      events=3, entities=1, qty_sum=12),
